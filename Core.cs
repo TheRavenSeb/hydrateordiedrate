@@ -443,12 +443,16 @@ namespace Hydrateordierate
                 if (next != stat.Base) SetStatValue(stat, next);
                 if (next <= 0f)
                 {
-                    float last;
-                    if (!lastHurt.TryGetValue(connection, out last) || Time.time - last >= 15f)
-                    {
-                        lastHurt[connection] = Time.time;
-                        Hurt(player);
-                    }
+                    Player p = c.Player as Player;
+                    if (p == null) continue;
+
+                    float t = Mathf.Max(0f, thirst[c] - dt * 100f / DrainSeconds);
+                    thirst[c] = t;
+
+                    if (p.PlayerController != null && t <= 0f && hurtNow)
+                        Hurt(p);
+
+                    Mod.Send(c, 10u, (uint)(t * 10f));
                 }
             }
         }
