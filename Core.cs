@@ -1,47 +1,48 @@
+using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Reflection;
 using Alta;
 using Alta.Console;
+using Alta.Global;
 using Alta.Liquid;
 using Alta.Networking;
 using Alta.Networking.Scripts.Player;
 using Alta.Networking.Servers;
 using Alta.Serialization;
 using Alta.StatSystem;
+using ATT.PlayerStates;
 using HarmonyLib;
 using MelonLoader;
 using UnityEngine;
 using Object = UnityEngine.Object;
-using Stream = Alta.Serialization.Stream;
 
-[assembly: MelonInfo(typeof(Hydrateordierate.Mod), "Hydrate or Dierate", "0.0.1", "TheRavenSeb")]
+[assembly: MelonInfo(typeof(Hydrateordierate.Mod), "Hydrate or Dierate", "1.1.0", "TheRavenSeb")]
 [assembly: MelonGame("Alta", "A Township Tale")]
 
 namespace Hydrateordierate
 {
     public class Mod : MelonMod
     {
-        public const int Type = 40;
         static bool isServer;
 
         public override void OnInitializeMelon()
         {
             isServer = CommandLineArguments.Contains("/start_server");
+            MelonLogger.Msg(isServer ? "Hydrate or Dierate: loaded on server." : "Hydrate or Dierate: loaded on client.");
+
+            if (!isServer) return;
+
+            ServerSide.InitializeWaterThirst();
             HarmonyLib.Harmony harmony = new HarmonyLib.Harmony("theravenseb.hydrateordierate");
-            if (isServer) MelonLogger.Msg("Hydrate or Dierate:loaded on server Initialized.");
-
-            if (isServer)
-            {
-                harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "LiquidAmountChanged"),
-                    prefix: new HarmonyMethod(typeof(ServerSide).GetMethod("BeforeDrink")));
-                harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "Initialize"),
-                    postfix: new HarmonyMethod(typeof(ServerSide).GetMethod("AfterMouthReady")));
-                MelonEvents.OnApplicationLateStart.Subscribe(RegisterCommands, 0, false);
-            }
-
-            else
-                harmony.Patch(AccessTools.Method(typeof(ConnectToServerUtility), "SetupConnectionToServer"),
-                    postfix: new HarmonyMethod(typeof(ClientSide).GetMethod("OnConnection")));
+            harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "LiquidAmountChanged"),
+                prefix: new HarmonyMethod(typeof(ServerSide).GetMethod("BeforeDrink")));
+            harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "Initialize"),
+                postfix: new HarmonyMethod(typeof(ServerSide).GetMethod("AfterMouthReady")));
+            MelonEvents.OnApplicationLateStart.Subscribe(RegisterCommands, 0, false);
         }
 
         static void RegisterCommands()
@@ -52,19 +53,9 @@ namespace Hydrateordierate
 
         public override void OnUpdate()
         {
+            ThirstStatSystem.Tick();
             if (isServer) ServerSide.Tick();
             else ClientSide.Tick();
-        }
-
-        public static void Codec(Stream s, ref uint kind, ref uint level)
-        {
-            s.SerializeBits(ref kind, 8);
-            s.SerializeBits(ref level, 16);
-        }
-
-        public static void Send(Connection c, uint kind, uint level)
-        {
-            c.Send(null, (MessageType)Type, delegate (Connection x, Stream s) { Codec(s, ref kind, ref level); });
         }
     }
 
@@ -114,15 +105,312 @@ namespace Hydrateordierate
         }
     }
 
+    static class ThirstStatSystem
+    {
+        public const string Name = "thirst";
+        const uint Hash = 0x48594452u;
+        const float Maximum = 100f;
+        static bool registered;
+        static bool prefabsDone;
+        static bool failed;
+        static float retryAt;
+        static float nextDiagnosticAt;
+        public static StatDefinition Definition { get; private set; }
+
+        public static void Tick()
+        {
+            if (failed || (registered && prefabsDone) || Time.time < retryAt) return;
+            retryAt = Time.time + 0.5f;
+            try
+            {
+                if (!registered && !Register()) ReportWaiting("the stat registry");
+                else if (!prefabsDone && !PatchPrefabs()) ReportWaiting("the player prefabs");
+            }
+            catch (Exception e)
+            {
+                Fail(e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        static bool Register()
+        {
+            HashedGeneralValue<StatDefinition>.CheckItems();
+            Type hashedType = typeof(HashedGeneralValue<StatDefinition>);
+            FieldInfo itemsField = FindField(hashedType, "items");
+            FieldInfo namesField = FindField(hashedType, "itemsByName");
+            FieldInfo hashField = FindField(typeof(StatDefinition), "hash");
+            FieldInfo nameField = FindField(typeof(StatDefinition), "statName");
+            FieldInfo saveField = FindField(typeof(StatDefinition), "isSaveSerialized");
+            FieldInfo syncField = FindField(typeof(StatDefinition), "changeToSync");
+            FieldInfo notchField = FindField(typeof(StatDefinition), "notchValue");
+            FieldInfo commandRangeField = FindField(typeof(StatDefinition), "commandMinimumAndMaximumValues");
+            if (itemsField == null || namesField == null || hashField == null || nameField == null ||
+                saveField == null || syncField == null || notchField == null || commandRangeField == null)
+                throw new MissingFieldException("a stat registry or StatDefinition field was not found");
+
+            IDictionary items = itemsField.GetValue(null) as IDictionary;
+            if (items == null || items.Count == 0) return false;
+            IDictionary names = namesField.GetValue(null) as IDictionary;
+            if (items.Contains(Hash) || (names != null && names.Contains(Name)))
+                throw new InvalidOperationException("stat hash or name is already registered");
+            foreach (DictionaryEntry entry in items)
+            {
+                StatDefinition existing = entry.Value as StatDefinition;
+                if (existing != null &&
+                    (string.Equals(existing.Name, Name, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(existing.name, Name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException("a stat named '" + Name + "' already exists (hash " + existing.Hash + ")");
+            }
+
+            StatDefinition definition = ScriptableObject.CreateInstance<StatDefinition>();
+            definition.name = Name;
+            definition.hideFlags = HideFlags.HideAndDontSave;
+            hashField.SetValue(definition, Convert.ChangeType(Hash, hashField.FieldType));
+            nameField.SetValue(definition, Name);
+            saveField.SetValue(definition, true);
+            SetNumeric(syncField, definition, 0.01f);
+            SetNumeric(notchField, definition, 1f);
+            commandRangeField.SetValue(definition, Activator.CreateInstance(commandRangeField.FieldType, true));
+
+            items.Add(Hash, definition);
+            if (names != null) names.Add(Name, definition);
+            Definition = definition;
+            registered = true;
+            MelonLogger.Msg("Hydrate or Dierate: registered native thirst stat (hash " + Hash + ").");
+            return true;
+        }
+
+        static bool PatchPrefabs()
+        {
+            PlayerControllerPrefabs prefabs = GlobalSettings<PlayerControllerPrefabs>.Instance;
+            if (prefabs == null) return false;
+
+            List<StatManager> managers = FindPlayerManagers(prefabs);
+            List<StatManager> populated = new List<StatManager>();
+            List<string> emptyManagers = new List<string>();
+            foreach (StatManager manager in managers)
+            {
+                List<StatDefinitionApplication> applications = manager.DefinitionApplications;
+                if (applications != null && applications.Count == 0)
+                {
+                    emptyManagers.Add(manager.name);
+                    continue;
+                }
+                if (applications == null)
+                    throw new InvalidOperationException("a player StatManager prefab has no definition list");
+                populated.Add(manager);
+            }
+            if (populated.Count == 0)
+                throw new InvalidOperationException("no player controller prefab has a StatManager with stats");
+
+            List<int> counts = new List<int>();
+            foreach (StatManager manager in populated)
+            {
+                List<StatDefinitionApplication> applications = manager.DefinitionApplications;
+                foreach (StatDefinitionApplication application in applications)
+                {
+                    if (application == null)
+                        throw new InvalidOperationException("a player StatManager prefab has an empty definition slot");
+                    if (application.Definition == Definition)
+                        throw new InvalidOperationException("a player StatManager prefab already contains the thirst stat");
+                }
+                int count = applications.Count;
+                if (Alta.Serialization.Stream.CalculateRequiredBits((uint)count) !=
+                    Alta.Serialization.Stream.CalculateRequiredBits((uint)(count + 1)))
+                    throw new InvalidOperationException("a StatManager prefab has " + count +
+                        " stats; adding thirst would widen the stat sync index");
+                if (!counts.Contains(count)) counts.Add(count);
+            }
+
+            List<List<StatDefinitionApplication>> additions = new List<List<StatDefinitionApplication>>();
+            foreach (StatManager manager in populated)
+            {
+                StatDefinitionApplication application = new StatDefinitionApplication(Definition, Maximum);
+                application.Name = Name;
+                SetNumericMember(application, "defaultMinimumValue", 0f);
+                SetNumericMember(application, "defaultMaximumValue", Maximum);
+                additions.Add(new List<StatDefinitionApplication> { application });
+            }
+            for (int i = 0; i < populated.Count; i++)
+                populated[i].DefinitionApplications.AddRange(additions[i]);
+
+            prefabsDone = true;
+            counts.Sort();
+            List<string> countNames = new List<string>();
+            foreach (int count in counts) countNames.Add(count.ToString());
+            MelonLogger.Msg("Hydrate or Dierate: added thirst to " + populated.Count +
+                " player StatManager prefab(s); vanilla counts " + string.Join("/", countNames.ToArray()) +
+                (emptyManagers.Count == 0 ? "." : "; left " + emptyManagers.Count + " zero-stat manager(s) unchanged."));
+            return true;
+        }
+
+        static List<StatManager> FindPlayerManagers(PlayerControllerPrefabs prefabs)
+        {
+            List<StatManager> managers = new List<StatManager>();
+            HashSet<int> seen = new HashSet<int>();
+            for (Type type = typeof(PlayerControllerPrefabs); type != null; type = type.BaseType)
+            {
+                foreach (FieldInfo field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    Component component = field.GetValue(prefabs) as Component;
+                    if (component == null) continue;
+                    foreach (StatManager manager in component.GetComponentsInChildren<StatManager>(true))
+                        if (manager != null && seen.Add(manager.GetInstanceID())) managers.Add(manager);
+                }
+            }
+            return managers;
+        }
+
+        static void ReportWaiting(string reason)
+        {
+            if (Time.time < nextDiagnosticAt) return;
+            nextDiagnosticAt = Time.time + 30f;
+            MelonLogger.Warning("Hydrate or Dierate: waiting to register native thirst stat: " + reason);
+        }
+
+        static Type FindType(string name)
+        {
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type type = assembly.GetType(name, false);
+                if (type != null) return type;
+            }
+            return null;
+        }
+
+        static FieldInfo FindField(Type type, string name)
+        {
+            for (Type current = type; current != null; current = current.BaseType)
+            {
+                FieldInfo field = current.GetField(name, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (field != null) return field;
+            }
+            return null;
+        }
+
+        static object GetMemberValue(Type type, object target, string name)
+        {
+            FieldInfo field = FindField(type, name);
+            if (field != null) return field.GetValue(target);
+            for (Type current = type; current != null; current = current.BaseType)
+            {
+                PropertyInfo property = current.GetProperty(name, BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (property != null) return property.GetValue(target, null);
+            }
+            return null;
+        }
+
+        static void SetNumeric(FieldInfo field, object target, float value)
+        {
+            field.SetValue(target, Convert.ChangeType(value, field.FieldType));
+        }
+
+        static void SetNumericMember(object target, string name, float value)
+        {
+            FieldInfo field = FindField(target.GetType(), name);
+            if (field == null) throw new MissingFieldException(target.GetType().FullName, name);
+            field.SetValue(target, Convert.ChangeType(value, field.FieldType));
+        }
+
+        static void Fail(string reason)
+        {
+            failed = true;
+            MelonLogger.Error("Hydrate or Dierate: native thirst stat install stopped: " + reason);
+        }
+    }
+
     public static class ServerSide
     {
         static ISocket socket;
-        static readonly Dictionary<Connection, float> thirst = new Dictionary<Connection, float>();
-        static readonly Dictionary<int, float> saved = new Dictionary<int, float>();
+        static readonly Dictionary<Connection, float> lastHurt = new Dictionary<Connection, float>();
         static float lastTick;
-        static float lastHurt;
         static LiquidData water;
+        static float waterThirstPerUnit = 40f;
+        static string waterThirstPath;
         public static float DrainSeconds = 5400f;
+
+        public static void InitializeWaterThirst()
+        {
+            waterThirstPath = Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory,
+                "Hydrateordierate", "water-thirst.txt");
+            if (!File.Exists(waterThirstPath))
+            {
+                string error;
+                if (!TrySaveWaterThirst(waterThirstPerUnit, out error))
+                    MelonLogger.Error("Hydrate or Dierate: could not create water thirst setting at " + waterThirstPath + ": " + error);
+                else
+                    MelonLogger.Msg("Hydrate or Dierate: created water thirst setting (" + waterThirstPerUnit.ToString("0.##", CultureInfo.InvariantCulture) + ").");
+                return;
+            }
+
+            string text;
+            try
+            {
+                text = File.ReadAllText(waterThirstPath).Trim();
+            }
+            catch (IOException exception)
+            {
+                MelonLogger.Error("Hydrate or Dierate: could not read water thirst setting at " + waterThirstPath + ": " + exception.Message);
+                return;
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                MelonLogger.Error("Hydrate or Dierate: could not read water thirst setting at " + waterThirstPath + ": " + exception.Message);
+                return;
+            }
+
+            float value;
+            if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                float.IsNaN(value) || float.IsInfinity(value) || value < 0f || value > 100f)
+            {
+                MelonLogger.Error("Hydrate or Dierate: invalid water thirst value in " + waterThirstPath + "; using default 40. The file was left unchanged.");
+                return;
+            }
+
+            waterThirstPerUnit = value;
+            MelonLogger.Msg("Hydrate or Dierate: water restores " + waterThirstPerUnit.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit.");
+        }
+
+        static bool TrySaveWaterThirst(float value, out string error)
+        {
+            string temporaryPath = waterThirstPath + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(waterThirstPath));
+                File.WriteAllText(temporaryPath, value.ToString("0.##", CultureInfo.InvariantCulture) + Environment.NewLine);
+                if (File.Exists(waterThirstPath)) File.Replace(temporaryPath, waterThirstPath, null);
+                else File.Move(temporaryPath, waterThirstPath);
+                error = null;
+                return true;
+            }
+            catch (IOException exception)
+            {
+                error = exception.Message;
+                return false;
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                error = exception.Message;
+                return false;
+            }
+        }
+
+        public static bool SetWaterThirst(float value, out string error)
+        {
+            if (string.IsNullOrEmpty(waterThirstPath))
+            {
+                error = "server setting storage has not initialized";
+                return false;
+            }
+            if (!TrySaveWaterThirst(value, out error)) return false;
+            waterThirstPerUnit = value;
+            return true;
+        }
+
+        public static float WaterThirstPerUnit
+        {
+            get { return waterThirstPerUnit; }
+        }
 
         public static void Tick()
         {
@@ -131,80 +419,78 @@ namespace Hydrateordierate
                 ISocket current = Socket.Current;
                 if (current == null || !current.IsServer || current.TransportSocket == null) return;
                 socket = current;
-                current.ConnectionCreated += Listen;
-                foreach (Connection c in current.Connections) Listen(c);
+                current.ConnectionCreated += TrackConnection;
+                foreach (Connection connection in current.Connections) TrackConnection(connection);
             }
 
-            if (Time.time - lastTick < 1f) return;
-            float dt = Time.time - lastTick;
-            lastTick = Time.time;
-            bool hurtNow = Time.time - lastHurt >= 15f;
-            if (hurtNow) lastHurt = Time.time;
-
-            lock (thirst)
+            float elapsed = Time.time - lastTick;
+            if (lastTick <= 0f)
             {
-                foreach (Connection c in new List<Connection>(thirst.Keys))
+                lastTick = Time.time;
+                return;
+            }
+            if (elapsed < 1f) return;
+            float dt = Mathf.Min(elapsed, 2f);
+            lastTick = Time.time;
+
+            foreach (Connection connection in socket.Connections)
+            {
+                Player player = connection.Player as Player;
+                Stat stat = GetThirstStat(player);
+                if (player == null || stat == null) continue;
+
+                float next = Mathf.Max(0f, stat.Base - dt * 100f / DrainSeconds);
+                if (next != stat.Base) SetStatValue(stat, next);
+                if (next <= 0f)
                 {
-                    Player p = c.Player as Player;
-                    if (p == null) continue;
-
-                    float t = Mathf.Max(0f, thirst[c] - dt * 100f / DrainSeconds);
-                    thirst[c] = t;
-
-                    if (p.PlayerController != null && t <= 0f && hurtNow)
-                        Hurt(p);
-
-                    Mod.Send(c, 10u, (uint)(t * 10f));
+                    float last;
+                    if (!lastHurt.TryGetValue(connection, out last) || Time.time - last >= 15f)
+                    {
+                        lastHurt[connection] = Time.time;
+                        Hurt(player);
+                    }
                 }
             }
         }
 
-        static void Listen(Connection c)
+        static void TrackConnection(Connection connection)
         {
-            c.SetHandler((MessageType)Mod.Type, OnHello);
-            c.Disconnected += Forget;
-            MelonLogger.Msg("Hydrate or Dierate:listening for connections.");
+            connection.Disconnected += Forget;
         }
 
-        static void Forget(Connection c)
+        static void Forget(Connection connection)
         {
-            lock (thirst)
-            {
-                float t;
-                int id = IdOf(c);
-                if (id != 0 && thirst.TryGetValue(c, out t)) saved[id] = t;
-                thirst.Remove(c);
-            }
+            lastHurt.Remove(connection);
         }
 
-        static void OnHello(Connection c, Stream s)
+        static Stat GetThirstStat(Player player)
         {
-            uint kind = 0, level = 0;
-            Mod.Codec(s, ref kind, ref level);
-            lock (thirst)
-            {
-                if (thirst.ContainsKey(c)) return;
-                float t;
-                thirst[c] = saved.TryGetValue(IdOf(c), out t) ? t : 100f;
-            }
+            if (player == null || player.PlayerController == null || player.PlayerController.Health == null ||
+                player.PlayerController.Health.StatManager == null) return null;
+            Stat stat;
+            return player.PlayerController.Health.StatManager.GetStat(ThirstStatSystem.Name, out stat) ? stat : null;
         }
 
-        static int IdOf(Connection c)
+        static void SetStatValue(Stat stat, float value)
         {
-            return c.UserInfo == null ? 0 : c.UserInfo.Identifier;
+            float next = Mathf.Clamp(value, 0f, 100f);
+            stat.ChangeData = next - stat.Base;
+            stat.Base = next;
+            stat.ForceServerUpdate();
         }
 
-        static void Hurt(Player p)
+        static void Hurt(Player player)
         {
             Stat health;
-            if (!p.PlayerController.Health.StatManager.GetStat("health", out health)) return;
+            if (!player.PlayerController.Health.StatManager.GetStat("health", out health)) return;
             const float step = 0.1f;
             const float floor = 0.2f;
             if (health.Base <= floor) return;
             float next = Mathf.Max(health.Base - step, floor);
             health.ChangeData = next - health.Base;
             health.Base = next;
-            MelonLogger.Msg("Hydrate or Dierate: " + NameOf(p) + " is dehydrated, health " + next.ToString("0.00"));
+            health.ForceServerUpdate();
+            MelonLogger.Msg("Hydrate or Dierate: " + NameOf(player) + " is dehydrated, health " + next.ToString("0.00"));
         }
 
         public static void BeforeDrink(PlayerDrinkingMouth __instance, ILiquidContainer container, int oldLevel, int newLevel)
@@ -213,21 +499,17 @@ namespace Hydrateordierate
             ConsumptionManager cm = Traverse.Create(__instance).Field("consumer").GetValue<ConsumptionManager>();
             if (cm == null || cm.Player == null) return;
             Player player = cm.Player.NetworkPlayer;
-            if (player == null) return;
+            Stat stat = GetThirstStat(player);
+            if (stat == null) return;
 
-            int units = newLevel - oldLevel;
-            float gain = PerUnit(container.ContainedLiquid) * units;
-
-            lock (thirst)
-            {
-                foreach (Connection c in new List<Connection>(thirst.Keys))
-                    if (object.ReferenceEquals(c.Player, player)) thirst[c] = Mathf.Min(100f, thirst[c] + gain);
-            }
+            float gain = PerUnit(container.ContainedLiquid) * (newLevel - oldLevel);
+            SetStatValue(stat, stat.Base + gain);
         }
-
 
         static float PerUnit(LiquidContent c)
         {
+            if (c.Liquid != null && c.Liquid.Hash == 44872u) return waterThirstPerUnit;
+
             float custom;
             if (c.Liquid != null && HydrateApi.TryGetLiquidThirst(c.Liquid.Hash, out custom))
                 return custom;
@@ -235,7 +517,7 @@ namespace Hydrateordierate
             if (c.Liquid == null)
                 return c.Data != null && c.Data.ChunkVisuals.Any() ? 25f : 10f;
 
-            return c.Liquid.Hash == 44872u ? 40f : 10f;
+            return 10f;
         }
 
         public static void AfterMouthReady(PlayerDrinkingMouth __instance)
@@ -259,50 +541,45 @@ namespace Hydrateordierate
 
         static float ThirstOf(Player player)
         {
-            lock (thirst)
-            {
-                foreach (KeyValuePair<Connection, float> e in thirst)
-                    if (object.ReferenceEquals(e.Key.Player, player)) return e.Value;
-            }
-            return 0f;
+            Stat stat = GetThirstStat(player);
+            return stat == null ? 0f : stat.Base;
         }
 
         public static bool SetThirst(IPlayer player, float value)
         {
-            lock (thirst)
-            {
-                foreach (Connection c in new List<Connection>(thirst.Keys))
-                    if (object.ReferenceEquals(c.Player, player)) { thirst[c] = Mathf.Clamp(value, 0f, 100f); return true; }
-            }
-            return false;
+            Stat stat = GetThirstStat(player as Player);
+            if (stat == null) return false;
+            SetStatValue(stat, value);
+            return true;
         }
 
         public static bool TryGetThirst(IPlayer player, out float value)
         {
-            lock (thirst)
+            Stat stat = GetThirstStat(player as Player);
+            if (stat != null)
             {
-                foreach (KeyValuePair<Connection, float> e in thirst)
-                    if (object.ReferenceEquals(e.Key.Player, player)) { value = e.Value; return true; }
+                value = stat.Base;
+                return true;
             }
             value = 0f;
             return false;
         }
 
-        public static string NameOf(Player p)
+        public static string NameOf(Player player)
         {
-            return p == null || p.UserInfo == null ? "(unknown)" : p.UserInfo.Username;
+            return player == null || player.UserInfo == null ? "(unknown)" : player.UserInfo.Username;
         }
 
         public static List<string> ListThirst()
         {
             List<string> lines = new List<string>();
-            lock (thirst)
+            if (socket == null) return lines;
+            foreach (Connection connection in socket.Connections)
             {
-                foreach (KeyValuePair<Connection, float> e in thirst)
-                {
-                    Player p = e.Key.Player as Player;
-                    lines.Add((p == null ? "(no player yet)" : NameOf(p)) + ": " + e.Value.ToString("0.0"));
-                }
+                Player player = connection.Player as Player;
+                float value;
+                if (player != null && TryGetThirst(player, out value))
+                    lines.Add(NameOf(player) + ": " + value.ToString("0.0"));
             }
             return lines;
         }
@@ -323,7 +600,7 @@ namespace Hydrateordierate
         public static string Get(Player player)
         {
             float value;
-            if (!ServerSide.TryGetThirst(player, out value)) return ServerSide.NameOf(player) + " is not tracked (no Hydrate or Dierate client)";
+            if (!ServerSide.TryGetThirst(player, out value)) return ServerSide.NameOf(player) + " has no native thirst stat";
             return ServerSide.NameOf(player) + ": " + value.ToString("0.0");
         }
 
@@ -331,7 +608,7 @@ namespace Hydrateordierate
         public static string List()
         {
             List<string> lines = ServerSide.ListThirst();
-            return lines.Count == 0 ? "no tracked players" : string.Join("\n", lines.ToArray());
+            return lines.Count == 0 ? "no players with a native thirst stat" : string.Join("\n", lines.ToArray());
         }
 
         [Command("drain", "Minutes for a full bar to empty, default 90")]
@@ -341,75 +618,374 @@ namespace Hydrateordierate
             ServerSide.DrainSeconds = minutes * 60f;
             return "a full bar now empties in " + minutes + " min";
         }
+
+        [WithPermissionOnly("server_owner")]
+        [Command("water", "Set thirst restored by each unit of water (0 to 100)")]
+        public static string Water(float amount)
+        {
+            if (!IsServerOwner()) return "only the server owner can change water thirst";
+            if (float.IsNaN(amount) || float.IsInfinity(amount) || amount < 0f || amount > 100f)
+                return "water thirst must be between 0 and 100";
+
+            string error;
+            if (!ServerSide.SetWaterThirst(amount, out error))
+            {
+                MelonLogger.Error("Hydrate or Dierate: failed to save water thirst setting: " + error);
+                return "could not save the water thirst setting: " + error;
+            }
+            return "water now restores " + amount.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit; saved to UserData/Hydrateordierate/water-thirst.txt";
+        }
+
+        [Command("water-get", "Show thirst restored by each unit of water")]
+        public static string WaterGet()
+        {
+            return "water restores " + ServerSide.WaterThirstPerUnit.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit";
+        }
+
+        static bool IsServerOwner()
+        {
+            CommandContext context = CommandService.CurrentContext;
+            return context != null && context.CallingUser != null && context.CallingUser.Policies != null &&
+                context.CallingUser.Policies.Any(policy => string.Equals(policy, "server_owner", StringComparison.OrdinalIgnoreCase));
+        }
     }
 
     public static class ClientSide
     {
-        static Connection server;
-        static int helloTries;
-        static float nextHello;
+        sealed class BarCopy
+        {
+            public StatBar Hunger;
+            public GameObject Bar;
+            public Material Material;
+            public readonly List<Material> Owned = new List<Material>();
+            public Transform NotchParent;
+            public readonly List<StatBarNotch> Notches = new List<StatBarNotch>();
+            public Material Reached;
+            public Material Unreached;
+            public float NotchCap = -1f;
+        }
+
+        const float BarMaximum = 100f;
+        static readonly Vector3 BarOffset = new Vector3(-0.015f, 0f, 0f);
+        static readonly Color FillColor = new Color(0.1f, 0.55f, 0.81f);
+        static readonly List<BarCopy> bars = new List<BarCopy>();
+        static readonly FieldInfo trackedStatField = FindField(typeof(StatBar), "trackedStatDefinition");
+        static readonly FieldInfo cornersField = FindField(typeof(StatBarSimple), "corners");
+        static readonly FieldInfo notchPrefabField = FindField(typeof(StatBar), "notchPrefab");
+        static readonly FieldInfo notchParentField = FindField(typeof(StatBar), "notchParentTransform");
+        static readonly FieldInfo angleWidthField = FindField(typeof(StatBar), "angleWidth");
         static float nextScan;
-        static float level = -1f;
-        static GameObject bar;
-        static Material mat;
-        static StatBar hunger;
-
-        public static void OnConnection(Connection connection)
-        {
-            server = connection;
-            helloTries = 0;
-            nextHello = 0f;
-            level = -1f;
-            connection.SetHandler((MessageType)Mod.Type, OnState);
-            MelonLogger.Msg("Hydrate or Dierate: Connected to server, waiting for thirst state...");
-        }
-
-        static void OnState(Connection c, Stream s)
-        {
-            uint kind = 0, lvl = 0;
-            Mod.Codec(s, ref kind, ref lvl);
-            level = lvl / 1000f;
-        }
+        static float nextBarDiagnosticAt;
+        static float nextBuildFailureDiagnosticAt;
+        static float nextStatDiagnosticAt;
+        static PlayerController barOwner;
 
         public static void Tick()
         {
-            if (server == null) return;
-            if (level < 0f && helloTries < 5 && Time.time >= nextHello && server.IsApproved && Player.Current != null)
+            PlayerController controller = PlayerController.Current;
+            if (barOwner != null && barOwner != controller) RemoveBars();
+            Player player = controller == null ? null : controller.NetworkPlayer;
+            if (ThirstStatSystem.Definition == null || player == null || controller.Health == null || controller.Health.StatManager == null) return;
+
+            Stat thirst;
+            if (!controller.Health.StatManager.GetStat(ThirstStatSystem.Name, out thirst) || thirst == null)
             {
-                Mod.Send(server, 0u, 0u);
-                helloTries++;
-                nextHello = Time.time + 3f;
+                if (Time.time >= nextStatDiagnosticAt)
+                {
+                    nextStatDiagnosticAt = Time.time + 30f;
+                    MelonLogger.Warning("Hydrate or Dierate: this client player has no native thirst stat; ensure the mod is installed on both client and server before joining.");
+                }
+                return;
             }
 
-            if (level < 0f) return;
-            if ((bar == null || hunger == null) && Time.time >= nextScan)
+            if (!Ready()) return;
+            float fraction = Mathf.Clamp01(thirst.Value / BarMaximum);
+            foreach (BarCopy copy in bars)
             {
-                nextScan = Time.time + 1f;
-                MakeBar();
+                copy.Material.SetColor("_FillColor", FillColor);
+                copy.Material.SetFloat("_FillProgress", fraction);
+                copy.Material.SetFloat("_NegativeChangeProgress", fraction);
+                copy.Material.SetFloat("_PositiveChangeProgress", 0f);
+                float alpha = copy.Hunger.Material == null ? 1f : copy.Hunger.Material.GetFloat("_AlphaLimit");
+                foreach (Material material in copy.Owned)
+                    if (material != null) material.SetFloat("_AlphaLimit", alpha);
+                UpdateNotches(copy, fraction, BarMaximum, alpha);
             }
-            if (bar == null) return;
-            mat.SetFloat("_FillProgress", level);
-            mat.SetFloat("_NegativeChangeProgress", level);
-            mat.SetFloat("_AlphaLimit", hunger.Material.GetFloat("_AlphaLimit"));
         }
 
-        static void MakeBar()
+        static bool Ready()
         {
-            foreach (StatBar b in Object.FindObjectsOfType<StatBar>())
+            foreach (BarCopy copy in bars)
             {
-                StatDefinition def = Traverse.Create(b).Field("trackedStatDefinition").GetValue<StatDefinition>();
-                if (def == null || def.Name != "hunger" || b.Material == null) continue;
-                hunger = b;
-                bar = Object.Instantiate(b.gameObject, b.transform.parent);
-                bar.name = "player_statCylinder Thirst";
-                Object.DestroyImmediate(bar.GetComponent<StatBar>());
-                mat = new Material(b.Material);
-                mat.SetColor("_FillColor", new Color(0.1f, 0.55f, 0.81f));
-                mat.SetFloat("_PositiveChangeProgress", 0f);
-                bar.GetComponent<Renderer>().sharedMaterial = mat;
-                bar.transform.localPosition = b.transform.localPosition + new Vector3(-0.016f, 0f, 0f);
-                break;
+                if (copy.Bar == null || copy.Hunger == null)
+                {
+                    RemoveBars();
+                    break;
+                }
             }
+            if (bars.Count < 2 && Time.realtimeSinceStartup >= nextScan)
+            {
+                nextScan = Time.realtimeSinceStartup + 1f;
+                Scan();
+            }
+            return bars.Count > 0;
+        }
+
+        static void Scan()
+        {
+            PlayerController controller = PlayerController.Current;
+            if (controller == null) return;
+            if (trackedStatField == null)
+            {
+                ReportBarProblem("StatBarBase.trackedStatDefinition was not found");
+                return;
+            }
+
+            foreach (StatBar bar in controller.GetComponentsInChildren<StatBar>(true))
+            {
+                if (bar == null || bar.gameObject == null || bar.transform == null) continue;
+                StatDefinition definition = trackedStatField.GetValue(bar) as StatDefinition;
+                if (definition == null || definition.Name != "hunger" || bar.Material == null || Has(bar)) continue;
+                BarCopy copy;
+                try
+                {
+                    copy = Build(bar);
+                }
+                catch (NullReferenceException exception)
+                {
+                    ReportBuildFailure(exception);
+                    continue;
+                }
+                catch (MissingReferenceException exception)
+                {
+                    ReportBuildFailure(exception);
+                    continue;
+                }
+                if (copy == null) continue;
+                bars.Add(copy);
+                barOwner = controller;
+                MelonLogger.Msg("Hydrate or Dierate: placed thirst bar next to hunger (" + bars.Count + " wrist bar(s)).");
+            }
+
+            if (bars.Count == 0) ReportBarProblem("no active hunger StatBar found yet; retrying after the local HUD initializes");
+        }
+
+        static bool Has(StatBar bar)
+        {
+            foreach (BarCopy copy in bars)
+                if (copy.Hunger == bar) return true;
+            return false;
+        }
+
+        static BarCopy Build(StatBar source)
+        {
+            if (source == null || source.gameObject == null || source.transform == null) return null;
+            Transform sourceRoot = source.transform;
+            Transform sourceParent;
+            try
+            {
+                sourceParent = sourceRoot.parent;
+            }
+            catch (NullReferenceException)
+            {
+                ReportBarProblem("a hunger bar was destroyed while the wrist bars were being scanned");
+                return null;
+            }
+
+            HashSet<string> keepPaths = new HashSet<string>();
+            Renderer[] corners = cornersField == null ? null : cornersField.GetValue(source) as Renderer[];
+            if (corners != null)
+                foreach (Renderer renderer in corners)
+                {
+                    string path = renderer == null ? null : PathFrom(sourceRoot, renderer.transform);
+                    if (!string.IsNullOrEmpty(path)) keepPaths.Add(path);
+                }
+
+            Transform sourceNotchParent = notchParentField == null ? null : notchParentField.GetValue(source) as Transform;
+            string notchPath = PathFrom(sourceRoot, sourceNotchParent);
+
+            GameObject clone = Object.Instantiate(source.gameObject, sourceParent);
+            clone.name = "Hydrate or Dierate Thirst Bar";
+            foreach (MonoBehaviour behaviour in clone.GetComponentsInChildren<MonoBehaviour>(true))
+                Object.DestroyImmediate(behaviour);
+
+            Renderer rootRenderer = clone.GetComponent<Renderer>();
+            if (rootRenderer == null)
+            {
+                Object.Destroy(clone);
+                ReportBarProblem("the cloned hunger bar has no root Renderer");
+                return null;
+            }
+
+            Transform notchParent = Follow(clone.transform, notchPath ?? string.Empty) ?? clone.transform;
+            List<Transform> remove = new List<Transform>();
+            List<string> removePaths = new List<string>();
+            foreach (Transform child in clone.GetComponentsInChildren<Transform>(true))
+            {
+                if (child == clone.transform) continue;
+                string path = PathFrom(clone.transform, child);
+                bool keep = false;
+                foreach (string keepPath in keepPaths)
+                    if (keepPath == path || keepPath.StartsWith(path + "/") || path.StartsWith(keepPath + "/")) keep = true;
+                if (notchPath != null && (notchPath == path || notchPath.StartsWith(path + "/"))) keep = true;
+                if (!keep)
+                {
+                    remove.Add(child);
+                    removePaths.Add(path);
+                }
+            }
+            for (int i = 0; i < remove.Count; i++)
+            {
+                string path = removePaths[i];
+                if (string.IsNullOrEmpty(path)) continue;
+                bool ancestorRemoved = false;
+                foreach (string candidate in removePaths)
+                    if (candidate != path && path.StartsWith(candidate + "/")) ancestorRemoved = true;
+                bool containsNotch = notchPath != null && (notchPath == path || notchPath.StartsWith(path + "/"));
+                if (!ancestorRemoved && !containsNotch) Object.DestroyImmediate(remove[i].gameObject);
+            }
+            if (notchParent != clone.transform)
+                for (int i = notchParent.childCount - 1; i >= 0; i--) Object.DestroyImmediate(notchParent.GetChild(i).gameObject);
+
+            BarCopy copy = new BarCopy();
+            copy.Hunger = source;
+            copy.Bar = clone;
+            copy.NotchParent = notchParent;
+            Material barMaterial = new Material(source.Material);
+            barMaterial.SetColor("_FillColor", FillColor);
+            barMaterial.SetFloat("_PositiveChangeProgress", 0f);
+            rootRenderer.sharedMaterial = barMaterial;
+            copy.Material = barMaterial;
+            copy.Owned.Add(barMaterial);
+
+            foreach (Renderer renderer in clone.GetComponentsInChildren<Renderer>(true))
+            {
+                if (renderer == rootRenderer || renderer.sharedMaterial == null) continue;
+                Material material = new Material(renderer.sharedMaterial);
+                renderer.sharedMaterial = material;
+                copy.Owned.Add(material);
+            }
+
+            if (source.ReachedMaterial != null) copy.Reached = new Material(source.ReachedMaterial);
+            if (source.UnreachedMaterial != null) copy.Unreached = new Material(source.UnreachedMaterial);
+            clone.transform.localPosition = source.transform.localPosition + BarOffset;
+            LayoutNotches(copy, BarMaximum);
+            return copy;
+        }
+
+        static void LayoutNotches(BarCopy copy, float cap)
+        {
+            copy.NotchCap = cap;
+            foreach (StatBarNotch notch in copy.Notches)
+                if (notch != null) Object.Destroy(notch.gameObject);
+            copy.Notches.Clear();
+
+            StatBarNotch prefab = notchPrefabField == null ? null : notchPrefabField.GetValue(copy.Hunger) as StatBarNotch;
+            if (prefab == null || cap <= 0f || copy.Reached == null || copy.Unreached == null) return;
+            float angle = angleWidthField == null ? 90f : Convert.ToSingle(angleWidthField.GetValue(copy.Hunger));
+            const float step = 10f;
+            int count = Mathf.Clamp(Mathf.CeilToInt(cap / step) - 1, 0, 40);
+            for (int i = 1; i <= count; i++)
+            {
+                float value = i * step;
+                StatBarNotch notch = Object.Instantiate(prefab, copy.NotchParent);
+                notch.name = "Hydrate or Dierate Thirst Notch";
+                notch.transform.localPosition = Vector3.zero;
+                notch.SetPosition(value / cap, angle, Mathf.Approximately(value % 50f, 0f));
+                notch.SetMaterial(copy.Unreached);
+                copy.Notches.Add(notch);
+            }
+        }
+
+        static void UpdateNotches(BarCopy copy, float fraction, float cap, float alpha)
+        {
+            if (copy.Reached == null || copy.Unreached == null) return;
+            if (!Mathf.Approximately(cap, copy.NotchCap)) LayoutNotches(copy, cap);
+            copy.Reached.SetFloat("_AlphaLimit", alpha);
+            copy.Unreached.SetFloat("_AlphaLimit", alpha);
+            foreach (StatBarNotch notch in copy.Notches)
+            {
+                if (notch == null) continue;
+                Material material = fraction >= notch.Position ? copy.Reached : copy.Unreached;
+                if (notch.Renderer != null && notch.Renderer.sharedMaterial != material) notch.SetMaterial(material);
+            }
+        }
+
+        static string PathFrom(Transform root, Transform target)
+        {
+            try
+            {
+                if (root == null || target == null) return null;
+                if (target == root) return string.Empty;
+                List<string> parts = new List<string>();
+                while (target != null && target != root)
+                {
+                    parts.Insert(0, target.name + "#" + target.GetSiblingIndex());
+                    target = target.parent;
+                }
+                return target == null ? null : string.Join("/", parts.ToArray());
+            }
+            catch (NullReferenceException)
+            {
+                return null;
+            }
+            catch (MissingReferenceException)
+            {
+                return null;
+            }
+        }
+
+        static Transform Follow(Transform root, string path)
+        {
+            if (path == null) return null;
+            if (path.Length == 0) return root;
+            Transform current = root;
+            foreach (string part in path.Split('/'))
+            {
+                int separator = part.LastIndexOf('#');
+                int index;
+                if (separator < 0 || !int.TryParse(part.Substring(separator + 1), out index) || index >= current.childCount) return null;
+                current = current.GetChild(index);
+            }
+            return current;
+        }
+
+        static FieldInfo FindField(Type type, string name)
+        {
+            for (Type current = type; current != null; current = current.BaseType)
+            {
+                FieldInfo field = current.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (field != null) return field;
+            }
+            return null;
+        }
+
+        static void ReportBarProblem(string message)
+        {
+            if (Time.time < nextBarDiagnosticAt) return;
+            nextBarDiagnosticAt = Time.time + 30f;
+            MelonLogger.Warning("Hydrate or Dierate: " + message + ".");
+        }
+
+        static void ReportBuildFailure(Exception exception)
+        {
+            if (Time.time < nextBuildFailureDiagnosticAt) return;
+            nextBuildFailureDiagnosticAt = Time.time + 30f;
+            MelonLogger.Warning("Hydrate or Dierate: hunger bar clone failed; skipping and retrying. " + exception);
+        }
+
+        static void RemoveBars()
+        {
+            foreach (BarCopy copy in bars)
+            {
+                if (copy.Bar != null) Object.Destroy(copy.Bar);
+                foreach (Material material in copy.Owned)
+                    if (material != null) Object.Destroy(material);
+                if (copy.Reached != null) Object.Destroy(copy.Reached);
+                if (copy.Unreached != null) Object.Destroy(copy.Unreached);
+            }
+            bars.Clear();
+            barOwner = null;
         }
     }
 }
