@@ -41,7 +41,7 @@ namespace Hydrateordierate
                 return;
             }
 
-            ServerSide.InitializeWaterThirst();
+            ServerSide.InitializeConfig();
             harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "LiquidAmountChanged"),
                 prefix: new HarmonyMethod(typeof(ServerSide).GetMethod("BeforeDrink")));
             harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "Initialize"),
@@ -333,62 +333,183 @@ namespace Hydrateordierate
         static readonly HashSet<Connection> moddedConnections = new HashSet<Connection>();
         static readonly HashSet<Connection> disabledLogged = new HashSet<Connection>();
         static float lastTick;
+        static float nextConfigReloadAt;
+        static float nextConfigErrorLogAt;
         static LiquidData water;
         static float waterThirstPerUnit = 40f;
-        static string waterThirstPath;
+        static string configPath;
         public static float DrainSeconds = 5400f;
 
-        public static void InitializeWaterThirst()
+        public static void InitializeConfig()
         {
-            waterThirstPath = Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory,
-                "Hydrateordierate", "water-thirst.txt");
-            if (!File.Exists(waterThirstPath))
+            configPath = Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory,
+                "Hydrateordierate", "config.txt");
+            if (!File.Exists(configPath))
             {
+                LoadLegacyWaterThirst();
                 string error;
-                if (!TrySaveWaterThirst(waterThirstPerUnit, out error))
-                    MelonLogger.Error("Hydrate or Dierate: could not create water thirst setting at " + waterThirstPath + ": " + error);
-                else
-                    MelonLogger.Msg("Hydrate or Dierate: created water thirst setting (" + waterThirstPerUnit.ToString("0.##", CultureInfo.InvariantCulture) + ").");
-                return;
+                if (!TrySaveConfig(DrainSeconds, waterThirstPerUnit, out error))
+                {
+                    MelonLogger.Error("Hydrate or Dierate: could not create config at " + configPath + ": " + error);
+                    return;
+                }
+                MelonLogger.Msg("Hydrate or Dierate: created config at " + configPath + ".");
             }
 
-            string text;
+            string reloadError;
+            if (!ReloadConfig(out reloadError))
+                MelonLogger.Error("Hydrate or Dierate: could not load config at " + configPath + ": " + reloadError);
+        }
+
+        static void LoadLegacyWaterThirst()
+        {
+            string legacyPath = Path.Combine(MelonLoader.Utils.MelonEnvironment.UserDataDirectory,
+                "Hydrateordierate", "water-thirst.txt");
+            if (!File.Exists(legacyPath)) return;
+
             try
             {
-                text = File.ReadAllText(waterThirstPath).Trim();
+                float value;
+                if (float.TryParse(File.ReadAllText(legacyPath).Trim(), NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out value) && IsValidWaterThirst(value))
+                {
+                    waterThirstPerUnit = value;
+                    MelonLogger.Msg("Hydrate or Dierate: migrated the existing water thirst setting into config.txt.");
+                }
+                else
+                {
+                    MelonLogger.Warning("Hydrate or Dierate: ignored invalid legacy water thirst setting at " + legacyPath + ".");
+                }
             }
             catch (IOException exception)
             {
-                MelonLogger.Error("Hydrate or Dierate: could not read water thirst setting at " + waterThirstPath + ": " + exception.Message);
-                return;
+                MelonLogger.Error("Hydrate or Dierate: could not read legacy water thirst setting at " + legacyPath + ": " + exception.Message);
             }
             catch (UnauthorizedAccessException exception)
             {
-                MelonLogger.Error("Hydrate or Dierate: could not read water thirst setting at " + waterThirstPath + ": " + exception.Message);
-                return;
+                MelonLogger.Error("Hydrate or Dierate: could not read legacy water thirst setting at " + legacyPath + ": " + exception.Message);
             }
-
-            float value;
-            if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
-                float.IsNaN(value) || float.IsInfinity(value) || value < 0f || value > 100f)
-            {
-                MelonLogger.Error("Hydrate or Dierate: invalid water thirst value in " + waterThirstPath + "; using default 40. The file was left unchanged.");
-                return;
-            }
-
-            waterThirstPerUnit = value;
-            MelonLogger.Msg("Hydrate or Dierate: water restores " + waterThirstPerUnit.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit.");
         }
 
-        static bool TrySaveWaterThirst(float value, out string error)
+        public static bool ReloadConfig(out string error)
         {
-            string temporaryPath = waterThirstPath + ".tmp";
+            return ReloadConfig(out error, true);
+        }
+
+        static bool ReloadConfig(out string error, bool logSuccess)
+        {
+            if (string.IsNullOrEmpty(configPath))
+            {
+                error = "server config storage has not initialized";
+                return false;
+            }
+
+            string[] lines;
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(waterThirstPath));
-                File.WriteAllText(temporaryPath, value.ToString("0.##", CultureInfo.InvariantCulture) + Environment.NewLine);
-                if (File.Exists(waterThirstPath)) File.Replace(temporaryPath, waterThirstPath, null);
-                else File.Move(temporaryPath, waterThirstPath);
+                lines = File.ReadAllLines(configPath);
+            }
+            catch (IOException exception)
+            {
+                error = exception.Message;
+                return false;
+            }
+            catch (UnauthorizedAccessException exception)
+            {
+                error = exception.Message;
+                return false;
+            }
+
+            float drainMinutes = 0f;
+            float waterValue = 0f;
+            bool hasDrain = false;
+            bool hasWater = false;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)) continue;
+                int separator = line.IndexOf('=');
+                if (separator <= 0)
+                {
+                    error = "invalid setting on line " + (i + 1);
+                    return false;
+                }
+
+                string key = line.Substring(0, separator).Trim();
+                string text = line.Substring(separator + 1).Trim();
+                float value;
+                if (!float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+                    float.IsNaN(value) || float.IsInfinity(value))
+                {
+                    error = "invalid number for '" + key + "' on line " + (i + 1);
+                    return false;
+                }
+
+                if (string.Equals(key, "drainMinutes", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (hasDrain)
+                    {
+                        error = "duplicate drainMinutes setting";
+                        return false;
+                    }
+                    drainMinutes = value;
+                    hasDrain = true;
+                }
+                else if (string.Equals(key, "waterThirstPerUnit", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (hasWater)
+                    {
+                        error = "duplicate waterThirstPerUnit setting";
+                        return false;
+                    }
+                    waterValue = value;
+                    hasWater = true;
+                }
+                else
+                {
+                    error = "unknown setting '" + key + "' on line " + (i + 1);
+                    return false;
+                }
+            }
+
+            if (!hasDrain || !hasWater)
+            {
+                error = "config must include drainMinutes and waterThirstPerUnit";
+                return false;
+            }
+            if (!IsValidDrainMinutes(drainMinutes))
+            {
+                error = "drainMinutes must be at least 0.1";
+                return false;
+            }
+            if (!IsValidWaterThirst(waterValue))
+            {
+                error = "waterThirstPerUnit must be between 0 and 100";
+                return false;
+            }
+
+            DrainSeconds = drainMinutes * 60f;
+            waterThirstPerUnit = waterValue;
+            error = null;
+            if (logSuccess)
+                MelonLogger.Msg("Hydrate or Dierate: config reloaded (drain " + drainMinutes.ToString("0.##", CultureInfo.InvariantCulture) + " min, water " + waterValue.ToString("0.##", CultureInfo.InvariantCulture) + " thirst/unit).");
+            return true;
+        }
+
+        static bool TrySaveConfig(float drainSeconds, float waterValue, out string error)
+        {
+            string temporaryPath = configPath + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+                string contents = "# Hydrate or Dierate server settings" + Environment.NewLine +
+                    "# Minutes for thirst to drain from 100 to 0" + Environment.NewLine +
+                    "drainMinutes=" + (drainSeconds / 60f).ToString("0.##", CultureInfo.InvariantCulture) + Environment.NewLine +
+                    "# Thirst restored by each unit of water" + Environment.NewLine +
+                    "waterThirstPerUnit=" + waterValue.ToString("0.##", CultureInfo.InvariantCulture) + Environment.NewLine;
+                File.WriteAllText(temporaryPath, contents);
+                if (File.Exists(configPath)) File.Replace(temporaryPath, configPath, null);
+                else File.Move(temporaryPath, configPath);
                 error = null;
                 return true;
             }
@@ -404,14 +525,47 @@ namespace Hydrateordierate
             }
         }
 
-        public static bool SetWaterThirst(float value, out string error)
+        static bool IsValidDrainMinutes(float minutes)
         {
-            if (string.IsNullOrEmpty(waterThirstPath))
+            return !float.IsNaN(minutes) && !float.IsInfinity(minutes) && minutes >= 0.1f && minutes <= float.MaxValue / 60f;
+        }
+
+        static bool IsValidWaterThirst(float value)
+        {
+            return !float.IsNaN(value) && !float.IsInfinity(value) && value >= 0f && value <= 100f;
+        }
+
+        public static bool SetDrainMinutes(float minutes, out string error)
+        {
+            if (!IsValidDrainMinutes(minutes))
             {
-                error = "server setting storage has not initialized";
+                error = "drain time must be at least 0.1 minutes";
                 return false;
             }
-            if (!TrySaveWaterThirst(value, out error)) return false;
+            if (string.IsNullOrEmpty(configPath))
+            {
+                error = "server config storage has not initialized";
+                return false;
+            }
+            float seconds = minutes * 60f;
+            if (!TrySaveConfig(seconds, waterThirstPerUnit, out error)) return false;
+            DrainSeconds = seconds;
+            return true;
+        }
+
+        public static bool SetWaterThirst(float value, out string error)
+        {
+            if (!IsValidWaterThirst(value))
+            {
+                error = "water thirst must be between 0 and 100";
+                return false;
+            }
+            if (string.IsNullOrEmpty(configPath))
+            {
+                error = "server config storage has not initialized";
+                return false;
+            }
+            if (!TrySaveConfig(DrainSeconds, value, out error)) return false;
             waterThirstPerUnit = value;
             return true;
         }
@@ -430,6 +584,26 @@ namespace Hydrateordierate
                 socket = current;
                 current.ConnectionCreated += TrackConnection;
                 foreach (Connection connection in current.Connections) TrackConnection(connection);
+            }
+
+            if (nextConfigReloadAt <= 0f)
+                nextConfigReloadAt = Time.time + 10f;
+            else if (Time.time >= nextConfigReloadAt)
+            {
+                nextConfigReloadAt = Time.time + 10f;
+                string error;
+                if (!ReloadConfig(out error, false))
+                {
+                    if (Time.time >= nextConfigErrorLogAt)
+                    {
+                        nextConfigErrorLogAt = Time.time + 30f;
+                        MelonLogger.Error("Hydrate or Dierate: automatic config reload failed: " + error);
+                    }
+                }
+                else
+                {
+                    nextConfigErrorLogAt = 0f;
+                }
             }
 
             float elapsed = Time.time - lastTick;
@@ -672,12 +846,33 @@ namespace Hydrateordierate
             return lines.Count == 0 ? "no players with thirst enabled" : string.Join("\n", lines.ToArray());
         }
 
-        [Command("drain", "Minutes for a full bar to empty, default 90")]
+        [Command("drain", "Set and save minutes for a full bar to empty")]
         public static string Drain(float minutes)
         {
-            minutes = Mathf.Max(0.1f, minutes);
-            ServerSide.DrainSeconds = minutes * 60f;
-            return "a full bar now empties in " + minutes + " min";
+            if (float.IsNaN(minutes) || float.IsInfinity(minutes) || minutes < 0.1f)
+                return "drain time must be at least 0.1 minutes";
+
+            string error;
+            if (!ServerSide.SetDrainMinutes(minutes, out error))
+            {
+                MelonLogger.Error("Hydrate or Dierate: failed to save drain setting: " + error);
+                return "could not save the drain setting: " + error;
+            }
+            return "a full bar now empties in " + minutes.ToString("0.##", CultureInfo.InvariantCulture) + " min; saved to config.txt";
+        }
+
+        [WithPermissionOnly("server_owner")]
+        [Command("reload", "Reload drain and water settings from config.txt")]
+        public static string Reload()
+        {
+            if (!IsServerOwner()) return "only the server owner can reload the thirst config";
+            string error;
+            if (!ServerSide.ReloadConfig(out error))
+            {
+                MelonLogger.Error("Hydrate or Dierate: failed to reload config: " + error);
+                return "could not reload the thirst config: " + error;
+            }
+            return "thirst config reloaded";
         }
 
         [WithPermissionOnly("server_owner")]
@@ -694,7 +889,7 @@ namespace Hydrateordierate
                 MelonLogger.Error("Hydrate or Dierate: failed to save water thirst setting: " + error);
                 return "could not save the water thirst setting: " + error;
             }
-            return "water now restores " + amount.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit; saved to UserData/Hydrateordierate/water-thirst.txt";
+            return "water now restores " + amount.ToString("0.##", CultureInfo.InvariantCulture) + " thirst per unit; saved to UserData/Hydrateordierate/config.txt";
         }
 
         [Command("water-get", "Show thirst restored by each unit of water")]
