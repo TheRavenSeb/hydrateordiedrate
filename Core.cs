@@ -20,7 +20,7 @@ using MelonLoader;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
-[assembly: MelonInfo(typeof(Hydrateordierate.Mod), "Hydrate or Dierate", "1.1.0", "TheRavenSeb")]
+[assembly: MelonInfo(typeof(Hydrateordierate.Mod), "Hydrate or Dierate", "0.0.1", "TheRavenSeb")]
 [assembly: MelonGame("Alta", "A Township Tale")]
 
 namespace Hydrateordierate
@@ -34,10 +34,14 @@ namespace Hydrateordierate
             isServer = CommandLineArguments.Contains("/start_server");
             MelonLogger.Msg(isServer ? "Hydrate or Dierate: loaded on server." : "Hydrate or Dierate: loaded on client.");
 
-            if (!isServer) return;
+            HarmonyLib.Harmony harmony = new HarmonyLib.Harmony("theravenseb.hydrateordierate");
+            if (!isServer)
+            {
+                ClientSide.Initialize(harmony);
+                return;
+            }
 
             ServerSide.InitializeWaterThirst();
-            HarmonyLib.Harmony harmony = new HarmonyLib.Harmony("theravenseb.hydrateordierate");
             harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "LiquidAmountChanged"),
                 prefix: new HarmonyMethod(typeof(ServerSide).GetMethod("BeforeDrink")));
             harmony.Patch(AccessTools.Method(typeof(PlayerDrinkingMouth), "Initialize"),
@@ -321,8 +325,13 @@ namespace Hydrateordierate
 
     public static class ServerSide
     {
+        public const int ModMessageType = 40;
+        const uint ClientHello = 0u;
         static ISocket socket;
+        static readonly object connectionStateLock = new object();
         static readonly Dictionary<Connection, float> lastHurt = new Dictionary<Connection, float>();
+        static readonly HashSet<Connection> moddedConnections = new HashSet<Connection>();
+        static readonly HashSet<Connection> disabledLogged = new HashSet<Connection>();
         static float lastTick;
         static LiquidData water;
         static float waterThirstPerUnit = 40f;
@@ -436,31 +445,78 @@ namespace Hydrateordierate
             foreach (Connection connection in socket.Connections)
             {
                 Player player = connection.Player as Player;
+                if (player == null) continue;
+                if (!IsConnectionThirstEnabled(connection))
+                {
+                    bool firstNotice;
+                    lock (connectionStateLock) firstNotice = disabledLogged.Add(connection);
+                    if (firstNotice)
+                        MelonLogger.Msg("Hydrate or Dierate: thirst disabled for " + NameOf(player) + " (client mod not detected).");
+                    continue;
+                }
+
                 Stat stat = GetThirstStat(player);
-                if (player == null || stat == null) continue;
+                if (stat == null) continue;
 
                 float next = Mathf.Max(0f, stat.Base - dt * 100f / DrainSeconds);
                 if (next != stat.Base) SetStatValue(stat, next);
                 if (next <= 0f)
                 {
-                    float last;
-                    if (!lastHurt.TryGetValue(connection, out last) || Time.time - last >= 15f)
+                    bool shouldHurt;
+                    lock (connectionStateLock)
                     {
-                        lastHurt[connection] = Time.time;
-                        Hurt(player);
+                        float last;
+                        shouldHurt = !lastHurt.TryGetValue(connection, out last) || Time.time - last >= 15f;
+                        if (shouldHurt) lastHurt[connection] = Time.time;
                     }
+                    if (shouldHurt) Hurt(player);
                 }
             }
         }
 
         static void TrackConnection(Connection connection)
         {
+            connection.SetHandler((MessageType)ModMessageType, ReceiveClientMessage);
+            connection.Disconnected -= Forget;
             connection.Disconnected += Forget;
+        }
+
+        static void ReceiveClientMessage(Connection connection, Alta.Serialization.Stream stream)
+        {
+            uint kind = uint.MaxValue;
+            stream.SerializeBits(ref kind, 8);
+            if (kind != ClientHello) return;
+
+            bool newlyEnabled;
+            lock (connectionStateLock)
+            {
+                newlyEnabled = moddedConnections.Add(connection);
+                if (newlyEnabled) disabledLogged.Remove(connection);
+            }
+            if (newlyEnabled) MelonLogger.Msg("Hydrate or Dierate: thirst enabled for a client with the mod.");
         }
 
         static void Forget(Connection connection)
         {
-            lastHurt.Remove(connection);
+            lock (connectionStateLock)
+            {
+                lastHurt.Remove(connection);
+                moddedConnections.Remove(connection);
+                disabledLogged.Remove(connection);
+            }
+        }
+
+        static bool IsConnectionThirstEnabled(Connection connection)
+        {
+            lock (connectionStateLock) return moddedConnections.Contains(connection);
+        }
+
+        static bool IsThirstEnabled(Player player)
+        {
+            if (player == null || socket == null) return false;
+            foreach (Connection connection in socket.Connections)
+                if (connection.Player == player) return IsConnectionThirstEnabled(connection);
+            return false;
         }
 
         static Stat GetThirstStat(Player player)
@@ -499,6 +555,7 @@ namespace Hydrateordierate
             ConsumptionManager cm = Traverse.Create(__instance).Field("consumer").GetValue<ConsumptionManager>();
             if (cm == null || cm.Player == null) return;
             Player player = cm.Player.NetworkPlayer;
+            if (!IsThirstEnabled(player)) return;
             Stat stat = GetThirstStat(player);
             if (stat == null) return;
 
@@ -541,13 +598,16 @@ namespace Hydrateordierate
 
         static float ThirstOf(Player player)
         {
+            if (!IsThirstEnabled(player)) return 0f;
             Stat stat = GetThirstStat(player);
             return stat == null ? 0f : stat.Base;
         }
 
         public static bool SetThirst(IPlayer player, float value)
         {
-            Stat stat = GetThirstStat(player as Player);
+            Player target = player as Player;
+            if (!IsThirstEnabled(target)) return false;
+            Stat stat = GetThirstStat(target);
             if (stat == null) return false;
             SetStatValue(stat, value);
             return true;
@@ -555,7 +615,8 @@ namespace Hydrateordierate
 
         public static bool TryGetThirst(IPlayer player, out float value)
         {
-            Stat stat = GetThirstStat(player as Player);
+            Player target = player as Player;
+            Stat stat = IsThirstEnabled(target) ? GetThirstStat(target) : null;
             if (stat != null)
             {
                 value = stat.Base;
@@ -600,7 +661,7 @@ namespace Hydrateordierate
         public static string Get(Player player)
         {
             float value;
-            if (!ServerSide.TryGetThirst(player, out value)) return ServerSide.NameOf(player) + " has no native thirst stat";
+            if (!ServerSide.TryGetThirst(player, out value)) return ServerSide.NameOf(player) + " has thirst disabled (client mod not detected)";
             return ServerSide.NameOf(player) + ": " + value.ToString("0.0");
         }
 
@@ -608,7 +669,7 @@ namespace Hydrateordierate
         public static string List()
         {
             List<string> lines = ServerSide.ListThirst();
-            return lines.Count == 0 ? "no players with a native thirst stat" : string.Join("\n", lines.ToArray());
+            return lines.Count == 0 ? "no players with thirst enabled" : string.Join("\n", lines.ToArray());
         }
 
         [Command("drain", "Minutes for a full bar to empty, default 90")]
@@ -679,9 +740,61 @@ namespace Hydrateordierate
         static float nextBuildFailureDiagnosticAt;
         static float nextStatDiagnosticAt;
         static PlayerController barOwner;
+        static Connection serverConnection;
+        static int helloAttempts;
+        static float nextHelloAt;
+
+        public static void Initialize(HarmonyLib.Harmony harmony)
+        {
+            MethodInfo connectionApproved = AccessTools.Method(typeof(JoinServerPipeline), "ConnectionApprovedByServer", new Type[] { typeof(Connection) });
+            if (connectionApproved == null)
+            {
+                MelonLogger.Error("Hydrate or Dierate: cannot detect modded clients because ConnectionApprovedByServer was not found.");
+                return;
+            }
+
+            harmony.Patch(connectionApproved, postfix: new HarmonyMethod(typeof(ClientSide).GetMethod("OnConnectionApproved", BindingFlags.Public | BindingFlags.Static)));
+        }
+
+        public static void OnConnectionApproved(Connection connection)
+        {
+            serverConnection = connection;
+            helloAttempts = 0;
+            nextHelloAt = 0f;
+        }
+
+        static void SendClientHello()
+        {
+            if (serverConnection == null || !serverConnection.IsApproved || PlayerController.Current == null ||
+                helloAttempts >= 5 || Time.time < nextHelloAt) return;
+
+            nextHelloAt = Time.time + 3f;
+            helloAttempts++;
+
+            NetworkingSettings settings = GlobalSettings<NetworkingSettings>.Instance;
+            var channel = settings == null ? null : settings.Channels
+                .Where(candidate => candidate.IsReliable)
+                .OrderBy(candidate => candidate.MaximumSendInterval)
+                .FirstOrDefault();
+            if (channel == null)
+            {
+                MelonLogger.Error("Hydrate or Dierate: cannot identify this client to the server because no reliable network channel is available.");
+                helloAttempts = 5;
+                return;
+            }
+
+            bool sent = serverConnection.Send(channel, (MessageType)ServerSide.ModMessageType,
+                delegate (Connection connection, Alta.Serialization.Stream stream)
+                {
+                    uint kind = 0u;
+                    stream.SerializeBits(ref kind, 8);
+                });
+            if (!sent) MelonLogger.Warning("Hydrate or Dierate: the client hello could not be sent; will retry if attempts remain.");
+        }
 
         public static void Tick()
         {
+            SendClientHello();
             PlayerController controller = PlayerController.Current;
             if (barOwner != null && barOwner != controller) RemoveBars();
             Player player = controller == null ? null : controller.NetworkPlayer;
